@@ -13,6 +13,13 @@ test_records = []
 is_all_pass = True
 
 
+def reset_test_records():
+    """重试轮开始前清空上一轮记录，汇总报告只反映最终一轮的真实结果"""
+    global is_all_pass
+    test_records.clear()
+    is_all_pass = True
+
+
 def print_step_log(step_num: int, operate_name: str, result: str, detail: str):
     """统一打印步骤日志，记录测试结果，失败标记全局失败"""
     global is_all_pass
@@ -36,7 +43,7 @@ def print_step_log(step_num: int, operate_name: str, result: str, detail: str):
 def open_app(package_name: str, step_num: int):
     """启动APP"""
     try:
-        resp = requests.post(f"{BRIDGE_SERVER_URL}/open_app", json={"package": package_name})
+        resp = requests.post(f"{BRIDGE_SERVER_URL}/open_app", json={"package": package_name}, timeout=20)
         resp_data = resp.json()
         if resp_data.get("code") == 0:
             print_step_log(step_num, f"启动应用{package_name}", "成功", f"服务返回:{resp_data}")
@@ -52,7 +59,7 @@ def click_by_text(text: str, step_num: int, desc: str):
     """根据文字点击页面控件"""
     try:
         payload = {"text": text, "id": None}
-        resp = requests.post(f"{BRIDGE_SERVER_URL}/click", json=payload)
+        resp = requests.post(f"{BRIDGE_SERVER_URL}/click", json=payload, timeout=20)
         resp_data = resp.json()
         if resp_data.get("code") == 0:
             print_step_log(step_num, desc, "成功", f"点击文字「{text}」，返回:{resp_data}")
@@ -95,7 +102,7 @@ def input_text_content(input_str: str, step_num: int, desc: str):
 def page_text_assert(target_text: str, step_num: int, desc: str) -> bool:
     """页面文本断言，判断文字是否存在"""
     try:
-        resp = requests.post(f"{BRIDGE_SERVER_URL}/ocr_check", json={"text": target_text})
+        resp = requests.post(f"{BRIDGE_SERVER_URL}/ocr_check", json={"text": target_text}, timeout=20)
         resp_data = resp.json()
         exist_flag = resp_data.get("exist", False)
         if exist_flag:
@@ -128,6 +135,109 @@ def input_split_code(input_str: str, step_num: int, desc: str):
 # 各类一次性弹窗的按钮候选（引导跳过、系统权限，兼容中英文）
 SKIP_BUTTONS = ("略過", "Skip")
 PERMISSION_BUTTONS = ("仅使用期间允许", "允许本次使用", "仅此一次", "While using the app", "Only this time")
+
+# reCAPTCHA 人机验证特征（中英文/简繁兼容，统一小写比较）
+RECAPTCHA_KEYWORDS = ("机器人", "機器人", "robot", "recaptcha")
+
+
+def recaptcha_appeared() -> bool:
+    """检测当前页面是否弹出了reCAPTCHA人机验证（reCAPTCHA在WebView中渲染，
+    勾选框文字可被无障碍树识别；验证是间歇性弹出的，不弹则直接放行）"""
+    try:
+        xml = d.dump_hierarchy()
+    except Exception as e:
+        print(f"读取页面失败，跳过reCAPTCHA检测：{e}")
+        return False
+    xml_lower = xml.lower()
+    return any(kw in xml_lower for kw in RECAPTCHA_KEYWORDS)
+
+
+def wait_recaptcha_manual(max_wait=180) -> bool:
+    """点击获取验证码后处理reCAPTCHA人机验证：先自动勾选，失败转人工等待
+
+    reCAPTCHA 异步加载且非每次出现：先观察几秒确认是否弹出，未弹出直接放行；
+    弹出时自动尝试勾选「我不是机器人」（通过与否由Google风控决定），
+    勾选被拒转图片挑战时必须人工完成，以验证控件从页面消失为完成标志。
+    """
+    # reCAPTCHA是异步加载的，先观察几秒确认是否真的弹出，避免误判跳过
+    print("检查是否出现reCAPTCHA人机验证…")
+    deadline = time.time() + 6
+    appeared = False
+    while time.time() < deadline:
+        if recaptcha_appeared():
+            appeared = True
+            break
+        time.sleep(1)
+    if not appeared:
+        print("未检测到reCAPTCHA人机验证，自动继续")
+        return False
+
+    print("\n" + "=" * 50)
+    print(">>> 检测到reCAPTCHA人机验证，正在尝试自动勾选「我不是机器人」…")
+    print("=" * 50 + "\n")
+    try_click_recaptcha_checkbox()
+    time.sleep(3)
+
+    challenge_hinted = False   # 已提示过图片挑战需人工完成
+    manual_hinted = False      # 已提示过自动勾选未通过需人工勾选
+    start = time.time()
+    while time.time() - start < max_wait:
+        try:
+            xml = d.dump_hierarchy()
+            xml_lower = xml.lower()
+            still_there = any(kw in xml_lower for kw in RECAPTCHA_KEYWORDS)
+            # 自动勾选被风控拒绝会转图片挑战（选红绿灯/汽车等），只能人工完成
+            if still_there and not challenge_hinted and (
+                "select all" in xml_lower or "verify" in xml_lower or "请完成" in xml
+            ):
+                challenge_hinted = True
+                print(">>> 自动勾选触发了图片挑战，请在手机上手动完成图片挑战…")
+            elif still_there and not challenge_hinted and not manual_hinted \
+                    and time.time() - start > 12:
+                manual_hinted = True
+                print(">>> 自动勾选未通过，请在手机上手动勾选「我不是机器人」…")
+        except Exception:
+            still_there = True  # 读取失败按仍在验证处理，避免误判提前放行
+        if not still_there:
+            time.sleep(2)  # 等页面跳转稳定
+            print("验证完成，脚本自动继续\n")
+            return True
+        time.sleep(2)
+    print("等待人工验证超时，继续尝试后续流程")
+    return False
+
+
+def try_click_recaptcha_checkbox():
+    """最佳尝试自动勾选reCAPTCHA「我不是机器人」复选框
+
+    先按无障碍树找复选框节点（中英文），找不到再按弹窗内勾选框的比例坐标点击。
+    点击是否被风控放行不由脚本决定：通过则弹窗自动关闭继续流程，
+    被拒则转图片挑战或保持原样，由wait_recaptcha_manual继续等待人工处理。
+    """
+    for selector in (
+        dict(text="I'm not a robot"),
+        dict(text="我不是机器人"),
+        dict(textContains="not a robot"),
+        dict(textContains="机器人"),
+        dict(descriptionContains="not a robot"),
+    ):
+        try:
+            node = d(**selector)
+            if node.exists(timeout=1):
+                node.click()
+                print(f"已自动点击reCAPTCHA复选框（匹配：{selector}）")
+                return True
+        except Exception:
+            continue
+    # 兜底：勾选框在验证弹窗左侧居中位置（对应920x2000截图中约(143,1077)）
+    try:
+        w, h = d.window_size()
+        d.click(x=int(w * 0.155), y=int(h * 0.539))
+        print("已按比例坐标点击reCAPTCHA复选框")
+        return True
+    except Exception as e:
+        print(f"自动点击reCAPTCHA复选框失败：{e}")
+        return False
 
 
 def click_if_any(candidates, wait=0.5) -> bool:
@@ -232,12 +342,15 @@ if __name__ == "__main__":
         click_any_text(["Get verification code", "獲取驗證碼"], step, "点击获取验证码按钮")
         step += 1
         time.sleep(3)
+        # reCAPTCHA可能在此步间歇性弹出，出现则等待人工勾选完成
+        wait_recaptcha_manual()
         if not d(resourceId="com.dfg.anfield.sit:id/custom_input_otp").exists(timeout=5):
             d.shell("input keyevent 4")
             time.sleep(1.5)
             click_any_text(["Get verification code", "獲取驗證碼"], step, "收起键盘后重试点击获取验证码")
             step += 1
             time.sleep(3)
+            wait_recaptcha_manual()
 
         # 请求验证码接口并填入
         otp_res = get_sms_otp("+8613613008664")
@@ -267,21 +380,37 @@ if __name__ == "__main__":
                 print(">>> 重启应用后自动重试 <<<\n")
                 open_app(package_name="com.dfg.anfield.sit", step_num=step)
                 step += 1
+            reset_test_records()
 
     # 关闭全屏广告，处理登录后一次性设置（语言弹窗/引导页）
     close_fullscreen_ad(d, wait_sec=10)
     handle_post_login_setup()
+    # page take over广告可能在设置处理完后才延迟弹出，再兜底关一次
+    close_fullscreen_ad(d, wait_sec=5)
 
     # 首次安装/清数据后，登录可能被一次性设置中断并弹回登录页，自动补一轮
     xml = d.dump_hierarchy()
     if "My coupons" not in xml and ("登入" in xml or "Log in" in xml):
         print("\n>>> 登录被初始设置弹回登录页，自动重试登录 <<<\n")
+        reset_test_records()
         try:
             step = login_flow(step)
             close_fullscreen_ad(d, wait_sec=10)
             handle_post_login_setup()
+            close_fullscreen_ad(d, wait_sec=5)
         except RuntimeError as e:
             print(f"重试登录中断：{e}")
+
+    # 登录后可能停在被推入的子页面（如Coupon history，无底部Tab），
+    # 且每次重新进入首页都可能再次弹出PTO广告。循环处理直到看到My coupons：
+    # 有广告（close_btn id/文字/desc可识别）先关广告；无广告又不在首页则按返回键
+    for _ in range(4):
+        if "My coupons" in d.dump_hierarchy():
+            break
+        if close_fullscreen_ad(d, wait_sec=3):
+            continue
+        d.shell("input keyevent 4")
+        time.sleep(1.5)
 
     # 最终断言：页面包含「My coupons」
     page_text_assert(target_text="My coupons", step_num=step, desc="登录成功断言：校验页面存在My coupons")

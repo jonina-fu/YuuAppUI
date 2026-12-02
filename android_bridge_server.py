@@ -29,12 +29,15 @@ def open_app():
 @app.route("/click", methods=["POST"])
 def click():
     data = request.json
+    clicked = False
     if data.get("text"):
-        d.xpath(f"//*[@text='{data['text']}']").click_exists(timeout=3)
+        clicked = d.xpath(f"//*[@text='{data['text']}']").click_exists(timeout=3)
     elif data.get("id"):
-        d(resourceId=data["id"]).click_exists(timeout=3)
+        clicked = d(resourceId=data["id"]).click_exists(timeout=3)
     time.sleep(1)
-    return jsonify({"code": 0, "msg": "点击完成"})
+    if clicked:
+        return jsonify({"code": 0, "msg": "点击完成"})
+    return jsonify({"code": -1, "msg": "未找到可点击控件"})
 
 @app.route("/input", methods=["POST"])
 def input_text():
@@ -126,29 +129,67 @@ def scroll():
     time.sleep(1)
     return jsonify({"code": 0, "msg": "滑动完成"})
 
-def close_fullscreen_ad(d, wait_sec=8):
+def close_fullscreen_ad(d, wait_sec=12, allow_coordinate_click=False):
     """
-    等待并点击右上角广告关闭叉号
-    三层兜底：文字匹配→描述匹配→右上角坐标点击
+    等待并关闭登录后可能弹出的全屏page take over广告（广告不一定每次出现）
+
+    关闭按钮可能是文字叉号、带无障碍描述的图标，或纯图片（层级里无任何标识，
+    只能按坐标点），依次尝试，点击成功即返回：
+    1. 应用广告容器的resource-id（close_btn，实测PTO广告用这个）
+    2. 多种叉号/跳过文字（× ✕ ✖ X Skip 跳过 关闭 Close）
+    3. content-desc 含 close/关闭/dismiss 的图标按钮
+    4. 右上角比例坐标兜底——默认关闭！无广告时盲点会误触页面其他元素
+      （曾把首页点进Coupon history导致断言失败），仅在明确需要时传True启用
     """
+    CLOSE_TEXTS = ("×", "✕", "✖", "✗", "Skip", "跳过", "关闭", "Close")
+    CLOSE_DESCS = ("close", "关闭", "dismiss")
+    # 应用自带广告容器的关闭按钮id（PTO广告实测：ImageView，无文字无desc，只能靠id或坐标）
+    AD_CLOSE_IDS = ("com.dfg.anfield.sit:id/close_btn",)
     start = time.time()
+    coordinate_tried = False
     while time.time() - start < wait_sec:
-        # 方式1：文字匹配 × / 关闭 / Skip
-        if d(textContains="×").exists(timeout=0.3):
-            d(textContains="×").click()
-            print("已点击广告关闭按钮 ×")
-            time.sleep(1)
-            return True
+        # 方式0：应用广告关闭按钮resource-id（最可靠）
+        for rid in AD_CLOSE_IDS:
+            try:
+                if d(resourceId=rid).exists(timeout=0.3):
+                    d(resourceId=rid).click()
+                    print(f"已点击广告关闭按钮（resourceId={rid}）")
+                    time.sleep(1.5)
+                    return True
+            except Exception:
+                continue
+        # 方式1：多种关闭/跳过文字
+        for t in CLOSE_TEXTS:
+            try:
+                if d(textContains=t).exists(timeout=0.3):
+                    d(textContains=t).click()
+                    print(f"已点击广告关闭按钮「{t}」")
+                    time.sleep(1.5)
+                    return True
+            except Exception:
+                continue
         # 方式2：content-desc 关闭按钮
-        # if d(descriptionContains="close").exists(timeout=0.3):
-        #     d(descriptionContains="close").click()
-        #     print("已点击广告关闭按钮")
-        #     time.sleep(1)
-        #     return True
-        # 方式3：兜底直接点击屏幕右上角坐标（通用全屏广告）
-        # d.click(x=920, y=110)
-        # time.sleep(0.8)
-    print(f"{wait_sec}秒内未检测到广告弹窗")
+        for desc in CLOSE_DESCS:
+            try:
+                if d(descriptionContains=desc).exists(timeout=0.3):
+                    d(descriptionContains=desc).click()
+                    print(f"已点击广告关闭按钮（desc含「{desc}」）")
+                    time.sleep(1.5)
+                    return True
+            except Exception:
+                continue
+        # 方式4：兜底直接点击右上角比例坐标（默认关闭，需显式启用）
+        # （按实测PTO广告close_btn中心(984,179)/1080x2340校准）
+        if allow_coordinate_click and not coordinate_tried and time.time() - start > 2:
+            coordinate_tried = True
+            try:
+                w, h = d.window_size()
+                d.click(x=int(w * 0.911), y=int(h * 0.0765))
+                print("已按右上角比例坐标点击广告关闭按钮")
+            except Exception as e:
+                print(f"坐标点击广告关闭按钮失败：{e}")
+            time.sleep(1.5)
+    print(f"{wait_sec}秒内未检测到广告弹窗或未能关闭")
     return False
 
 @app.route("/ocr_check", methods=["POST"])
