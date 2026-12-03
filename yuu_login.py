@@ -1,4 +1,5 @@
 import time
+import re
 import requests
 from dotenv import load_dotenv
 from android_bridge_server import d,close_fullscreen_ad
@@ -130,6 +131,31 @@ def input_split_code(input_str: str, step_num: int, desc: str):
         err_msg = f"输入验证码异常：{str(e)}"
         print(f"【步骤{step_num}】{desc} 失败｜{err_msg}")
         raise RuntimeError(f"步骤{step_num} 中断：{err_msg}")
+
+
+def wait_for_otp_page(max_wait=45):
+    """点击获取验证码后，等待OTP输入页就绪；期间reCAPTCHA弹出则先走人机验证
+
+    reCAPTCHA组件可能延迟加载（实测有等了十几秒才弹的情况）：
+    循环同时观察OTP输入框与人机验证弹窗，任一出现即处理，直到OTP输入框可点或超时。
+    """
+    deadline = time.time() + max_wait
+    captcha_handled = False
+    while time.time() < deadline:
+        xml = d.dump_hierarchy()
+        if "custom_input_otp" in xml:
+            print("验证码输入页已就绪")
+            return True
+        if not captcha_handled and recaptcha_appeared():
+            wait_recaptcha_manual()   # 自动勾选，图片挑战转人工等待
+            captcha_handled = True    # 只处理一轮弹窗，避免死循环
+            continue
+        time.sleep(1.5)
+    # 超时：打印页面可见文本帮助定位（如短信频率限制提示）
+    xml = d.dump_hierarchy()
+    texts = re.findall(r'text="([^"]{4,40})"', xml)
+    print(f"等待OTP输入页超时，页面可见文本：{texts[:12]}")
+    return "custom_input_otp" in xml
 
 
 # 各类一次性弹窗的按钮候选（引导跳过、系统权限，兼容中英文）
@@ -338,19 +364,18 @@ if __name__ == "__main__":
         step += 1
         time.sleep(2)
 
-        # 点击获取验证码；若键盘遮挡未跳转到OTP页，收起键盘重试一次
+        # 点击获取验证码；等待OTP输入页就绪（reCAPTCHA可能延迟弹出，出现则先人机验证）
         click_any_text(["Get verification code", "獲取驗證碼"], step, "点击获取验证码按钮")
         step += 1
-        time.sleep(3)
-        # reCAPTCHA可能在此步间歇性弹出，出现则等待人工勾选完成
-        wait_recaptcha_manual()
-        if not d(resourceId="com.dfg.anfield.sit:id/custom_input_otp").exists(timeout=5):
+        if not wait_for_otp_page(max_wait=45):
+            # 首次等待失败：收起键盘后重试一次获取验证码
             d.shell("input keyevent 4")
             time.sleep(1.5)
             click_any_text(["Get verification code", "獲取驗證碼"], step, "收起键盘后重试点击获取验证码")
             step += 1
-            time.sleep(3)
-            wait_recaptcha_manual()
+            if not wait_for_otp_page(max_wait=45):
+                print_step_log(step, "等待验证码输入页", "失败", "OTP输入框一直未出现")
+                raise RuntimeError("OTP输入框一直未出现，无法输入验证码")
 
         # 请求验证码接口并填入
         otp_res = get_sms_otp("+8613613008664")
