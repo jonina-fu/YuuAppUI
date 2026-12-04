@@ -155,16 +155,35 @@ PTO 全屏广告关闭，四层定位按可靠性排序：`close_btn` resource-i
 | 登录会话失效（约 2 小时） | SIT 服务端会话时长 | 脚本报「未登录状态」，先运行 `yuu_login.py` |
 | reCAPTCHA 图片挑战 | Google 风控识别自动化 | 脚本自动勾选复选框；图片挑战人工完成。根治方案：SIT 环境换 Google 官方测试密钥 |
 
+## 项目结构（三层架构）
+
+```
+AppUi/
+├── core/                      # 基础设施层（与页面无关的通用能力）
+│   ├── device.py              # u2连接、parse_nodes、safe_dump（残缺层级重试+熄屏唤醒）、拉起应用
+│   └── navigator.py           # ensure_home_tab（含冷重启/未登录检测）、goto_latest_offers、关广告
+├── pages/                     # 页面/模块层（控件id + 该页面的原子操作）
+│   ├── home_page.py           # 品牌图标行（复位/遍历选择）、CTA横幅、offer卡片搜索、CARD_TYPES策略表
+│   ├── redeem_sheet.py        # 兑换弹层：Gift开关、数量、区号、手机号、底部Redeem、引导等待
+│   └── dialogs.py             # 外跳确认弹窗（Go to website）
+├── yuu_login.py               # 业务流层：场景编排 + 断言（各脚本可独立运行，入口不变）
+├── yuu_logout.py / yuu_redeem.py / yuu_shopnow.py / yuu_gift.py
+└── config → 各脚本的常量区（目标卡片关键词、手机号、策略表参数等）
+```
+
+分工原则：**pages 层回答"页面有什么、能做什么"，业务流层回答"用例验证什么"，core 层回答"怎么和设备打交道"**。
+新增兑换卡片类型只需在 `pages/home_page.py` 的 CARD_TYPES 表加一项；App 控件 id 改版只需改 pages 对应文件。
+
 ## 脚本依赖关系
 
 ```
-android_bridge_server.py（桥接服务，独立进程常驻）
-        │ import
-        ├── yuu_login.py    ──┐
-        ├── yuu_logout.py     ├── 复用 close_fullscreen_ad、设备连接 d
-        ├── yuu_redeem.py   ──┤
-        ├── yuu_shopnow.py    │（yuu_redeem/yuu_gift/yuu_shopnow 同时复用
-        └── yuu_gift.py     ──┘   ensure_home_tab/goto_latest_offers/品牌选择等函数）
+android_bridge_server.py（桥接服务，独立进程常驻；yuu_login 走 HTTP 接口，其余脚本直接 import 其设备连接）
+        │
+        ├── core/device.py ── core/navigator.py
+        │         │
+        ├── pages/home_page.py ── pages/redeem_sheet.py ── pages/dialogs.py
+        │         │
+yuu_login.py（HTTP 桥接） │ yuu_redeem.py │ yuu_gift.py │ yuu_shopnow.py │ yuu_logout.py
 get_yuu_otp.py（LoginRadius 短信验证码，被 yuu_login 调用）
 env_loader.py（.env 加载，被验证码脚本使用）
 ```

@@ -1,5 +1,6 @@
 """YUU SIT 送朋友(Gift to friend)流程自动化
 
+业务流入口：页面操作在 pages/redeem_sheet.py，通用能力在 core/。
 流程：
   1. 主页 → Latest offers → 选中7-ELEVEN品牌（CTA横幅验证）
   2. 找到目标卡片（默认'Testing Targeted Retail ticket'）→ 点击卡片上的Redeem按钮
@@ -20,13 +21,12 @@ import re
 import sys
 import time
 
-import uiautomator2 as u2
+from core.device import d, parse_nodes, safe_dump
+from core.navigator import ensure_home_tab, goto_latest_offers
+from pages.home_page import find_target_card, get_balance, select_target_brand
+from pages.redeem_sheet import (click_bottom_redeem, click_increment,
+                                input_phone, select_country_code, toggle_gift_on)
 
-from yuu_redeem import (ensure_home_tab, goto_latest_offers,
-                        parse_nodes, safe_dump, select_target_brand)
-
-PKG = "com.dfg.anfield.sit:id/"
-YUU_PKG = "com.dfg.anfield.sit"
 CARD_KEY = sys.argv[1] if sys.argv[1:2] and not sys.argv[1].startswith("--") else "Testing Targeted Retail ticket"
 DRY_RUN = "--dry" in sys.argv
 COUNTRY_CODE = "+86"
@@ -34,50 +34,12 @@ PHONE = "18049779775"
 # 成功文案（toast转瞬即逝，需密集采样；余额下降作辅助证据）
 SUCCESS_MARKERS = ("Reward redeemed", "Gift sent", "已兌換", "贈送成功", "successfully")
 
-NODE_RE = re.compile(r"<node[^>]*>")
-
-
-def parse_nodes_local(xml):
-    out = []
-    for m in NODE_RE.finditer(xml):
-        node = m.group(0)
-
-        def attr(name, s=node):
-            mm = re.search(rf'{name}="([^"]*)"', s)
-            return mm.group(1) if mm else ""
-
-        bm = re.search(r'bounds="\[(\d+),(\d+)\]\[(\d+),(\d+)\]"', node)
-        if not bm:
-            continue
-        l, t, r, b = map(int, bm.groups())
-        out.append({"text": attr("text"), "rid": attr("resource-id"),
-                    "checked": 'checked="true"' in node,
-                    "cx": (l + r) // 2, "cy": (t + b) // 2,
-                    "top": t, "bot": b})
-    return out
-
-
-def find_card_button(keyword):
-    """找到目标卡片及同列下方Redeem按钮，返回按钮节点或None"""
-    xml = safe_dump()
-    ns = parse_nodes_local(xml)
-    titles = [n for n in ns
-              if n["rid"] == PKG + "titleTextView" and keyword.lower() in n["text"].lower()]
-    for t in titles:
-        for x in ns:
-            if (x["rid"] == PKG + "ctaTextView"
-                    and any(x["text"].startswith(p) for p in ("Redeem", "兌換"))
-                    and abs(x["cx"] - t["cx"]) < 260 and x["top"] > t["bot"]):
-                print(f"找到卡片：{t['text']!r} 按钮 {x['text']!r}({x['cx']},{x['cy']})")
-                return x
-        print("标题可见但按钮未露出，上划继续找")
-        return None
-    return None
+PKG = "com.dfg.anfield.sit:id/"
 
 
 def scroll_to_card(keyword, max_swipes=8):
     """滚动搜索目标卡片及按钮；残缺层级（无卡片节点）时重读不滑动"""
-    found = find_card_button(keyword)
+    found = find_target_card(keyword)
     swipes = 0
     stale = 0
     while found is None and swipes < max_swipes:
@@ -91,108 +53,12 @@ def scroll_to_card(keyword, max_swipes=8):
                 time.sleep(1.2)
             continue
         stale = 0
-        found = find_card_button(keyword)
+        found = find_target_card(keyword)
         if found is None:
             swipes += 1
             d.swipe_ext("up", scale=0.4)
             time.sleep(1.2)
     return found
-
-
-def toggle_gift_on():
-    """拨动Gift to friend开关（点开关节点自身中心），返回是否为ON"""
-    for _ in range(3):
-        sw = next((n for n in parse_nodes_local(safe_dump())
-                   if n["rid"] == PKG + "giftToFriendSwitch"), None)
-        if not sw:
-            time.sleep(1.5)
-            continue
-        d.click(x=sw["cx"], y=sw["cy"])
-        print(f"已点击Gift to friend开关({sw['cx']},{sw['cy']})")
-        time.sleep(2)
-        sw = next((n for n in parse_nodes_local(safe_dump())
-                   if n["rid"] == PKG + "giftToFriendSwitch"), None)
-        if sw and sw["checked"]:
-            print("开关已拨到ON，送朋友表单已出现")
-            return True
-        print("开关仍为OFF，重试…")
-    print("❌ Gift to friend开关未能拨到ON")
-    return False
-
-
-def click_increment():
-    """点击数量+号"""
-    xml = safe_dump()
-    inc = next((n for n in parse_nodes_local(xml) if n["rid"] == PKG + "increment"), None)
-    if not inc:
-        print("❌ 未找到数量+按钮")
-        return False
-    d.click(x=inc["cx"], y=inc["cy"])
-    print(f"已点击+号({inc['cx']},{inc['cy']})，数量加一")
-    time.sleep(1.5)
-    return True
-
-
-def select_country_code(code="+86"):
-    """点开区号选择器，从弹窗选项中选择目标区号"""
-    xml = safe_dump()
-    spinner = next((n for n in parse_nodes_local(xml)
-                    if n["rid"] == PKG + "custom_input_spinner"), None)
-    if not spinner:
-        print("❌ 未找到区号选择器")
-        return False
-    d.click(x=spinner["cx"], y=spinner["cy"])
-    time.sleep(2)
-    for _ in range(3):
-        xml = safe_dump()
-        opt = next((n for n in parse_nodes_local(xml) if n["text"] == code), None)
-        if opt:
-            d.click(x=opt["cx"], y=opt["cy"])
-            print(f"已选择区号{code}")
-            time.sleep(1.5)
-            return True
-        time.sleep(1)
-    print(f"❌ 区号弹窗中未找到{code}")
-    return False
-
-
-def input_phone(number):
-    """点击手机号输入框并输入号码，收起键盘"""
-    xml = safe_dump()
-    edit = next((n for n in parse_nodes_local(xml)
-                 if n["rid"] == PKG + "giftPhoneNumberEditText"), None)
-    if not edit:
-        print("❌ 未找到手机号输入框")
-        return False
-    d.click(x=edit["cx"], y=edit["cy"])
-    time.sleep(1.5)
-    d.shell(f"input text {number}")
-    print(f"已输入手机号{number}")
-    time.sleep(1.5)
-    d.shell("input keyevent 4")  # 收起键盘
-    time.sleep(1.5)
-    xml = safe_dump()
-    ok = number in xml
-    print("号码已填入：" , ok)
-    return ok
-
-
-def click_bottom_redeem():
-    """点击弹层底部Redeem按钮"""
-    xml = safe_dump()
-    btn = next((n for n in parse_nodes_local(xml)
-                if n["rid"] == PKG + "itemRedeemBalanceTextView"
-                and n["bot"] > 1900), None)
-    if not btn:
-        btn = next((n for n in parse_nodes_local(xml)
-                    if any(n["text"].startswith(p) for p in ("Redeem", "兌換"))
-                    and n["bot"] > 1900), None)
-    if not btn:
-        print("❌ 未找到底部Redeem按钮")
-        return False
-    d.click(x=btn["cx"], y=btn["cy"])
-    print(f"已点击底部按钮 {btn['text']!r}({btn['cx']},{btn['cy']})")
-    return True
 
 
 def confirm_gift():
@@ -204,7 +70,7 @@ def confirm_gift():
             time.sleep(1)
             continue
         time.sleep(2)  # 等弹窗渲染稳定
-        btn = next((n for n in parse_nodes_local(safe_dump())
+        btn = next((n for n in parse_nodes(safe_dump())
                     if re.match(r"^(Confirm|Comfirm)$", n["text"].strip(), re.I)), None)
         if btn:
             d.click(x=btn["cx"], y=btn["cy"])
@@ -219,7 +85,7 @@ def verify_success(before_balance):
     deadline = time.time() + 12
     while time.time() < deadline:
         xml = safe_dump()
-        texts = [n["text"] for n in parse_nodes_local(xml)]
+        texts = [n["text"] for n in parse_nodes(xml)]
         hit = [t for t in texts if any(m.lower() in t.lower() for m in SUCCESS_MARKERS)]
         if hit:
             print(f"✅ 成功文案可见：{hit}")
@@ -231,16 +97,6 @@ def verify_success(before_balance):
         time.sleep(0.5)
     print(f"⚠️ 未见成功文案；余额 {before_balance} → {get_balance()}，请人工确认")
     return False
-
-
-def get_balance():
-    xml = safe_dump()
-    n = next((n for n in parse_nodes_local(xml)
-              if n["rid"] == PKG + "home_reward_toolbar_collapsed_toolbar_balance"), None)
-    if not n:
-        return None
-    mm = re.search(r"[\d,]+", n["text"])
-    return mm.group(0) if mm else None
 
 
 def gift_flow():
@@ -261,9 +117,10 @@ def gift_flow():
     if DRY_RUN:
         print("DRY RUN：定位完成，跳过实际操作")
         return True
+    cta = btn[0]  # find_target_card 返回 (按钮节点, 类型dict)
 
     balance_before = get_balance()
-    d.click(x=btn["cx"], y=btn["cy"])
+    d.click(x=cta["cx"], y=cta["cy"])
     print("已点击卡片Redeem按钮，弹层打开中（含引导动画，稍候）…")
     time.sleep(3)
 
@@ -282,8 +139,6 @@ def gift_flow():
 
     return verify_success(balance_before)
 
-
-d = u2.connect()
 
 if __name__ == "__main__":
     ok = gift_flow()
